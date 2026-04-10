@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Cat's Cradle — Laser Edition</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #06060c; overflow: hidden; font-family: system-ui; }
+canvas { display: block; }
+#status {
+  position: fixed; top: 20px; left: 50%; transform: translateX(-50%);
+  color: #0ff; font-size: 14px; z-index: 10; text-align: center;
+  text-shadow: 0 0 10px #0ff; transition: opacity 0.8s;
+}
+#info {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  color: rgba(255,255,255,0.25); font-size: 12px; z-index: 10;
+}
+</style>
+</head>
+<body>
+<div id="status">Initializing hand tracking…</div>
+<div id="info">Touch matching fingertips together for explosions</div>
+<video id="video" playsinline style="display:none"></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.min.js"></script>
+
+<script>
+let W = window.innerWidth, H = window.innerHeight;
+const canvas = document.createElement('canvas');
+canvas.width = W; canvas.height = H;
+document.body.appendChild(canvas);
+const ctx = canvas.getContext('2d');
+
+const video = document.getElementById('video');
+const statusEl = document.getElementById('status');
+
+let leftHand = null, rightHand = null;
+const TIPS = [4, 8, 12, 16, 20];
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],[0,17]
+];
+
+const LASER_COLORS = [
+  {core:'#ffffff', mid:'#00ffff', outer:'#0066ff'},
+  {core:'#ffffff', mid:'#ff00ff', outer:'#8800aa'},
+  {core:'#ffffcc', mid:'#ffff00', outer:'#ff8800'},
+  {core:'#ffffff', mid:'#00ff88', outer:'#00aa44'},
+  {core:'#ffe0f0', mid:'#ff4488', outer:'#cc0044'}
+];
+
+// --- Particle System ---
+const particles = [];
+const MAX_PARTICLES = 600;
+
+function spawnExplosion(x, y, colorIdx) {
+  const c = LASER_COLORS[colorIdx];
+  const count = 35 + Math.random() * 20 | 0;
+  for (let i = 0; i < count && particles.length < MAX_PARTICLES; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 1.5 + Math.random() * 5;
+    const life = 0.6 + Math.random() * 0.6;
+    const size = 1.5 + Math.random() * 3;
+    const colors = [c.core, c.mid, c.outer];
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 1,
+      life, maxLife: life,
+      size,
+      color: colors[Math.random() * 3 | 0],
+      glow: c.mid
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.08;
+    p.vx *= 0.985;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const t = p.life / p.maxLife;
+    const alpha = t * t;
+    const r = p.size * (0.5 + t * 0.5);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.shadowColor = p.glow;
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// --- Touch detection ---
+const TOUCH_DIST = 45;
+const touchCooldowns = [0, 0, 0, 0, 0];
+
+// --- MediaPipe ---
+const hands = new Hands({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
+hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+hands.onResults(results => {
+  leftHand = null; rightHand = null;
+  if (results.multiHandLandmarks && results.multiHandedness) {
+    for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+      const label = results.multiHandedness[i].label;
+      if (label === 'Right') leftHand = results.multiHandLandmarks[i];
+      else rightHand = results.multiHandLandmarks[i];
+    }
+  }
+});
+
+async function init() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:1280,height:720}});
+    video.srcObject = stream; await video.play();
+    const cam = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: 1280, height: 720
+    });
+    cam.start();
+    statusEl.textContent = 'Tracking active';
+    setTimeout(() => statusEl.style.opacity = '0', 2000);
+  } catch(e) { statusEl.textContent = 'Camera access denied'; }
+}
+
+// --- Drawing ---
+function lm2px(lm) { return { x: (1 - lm.x) * W, y: lm.y * H }; }
+
+function drawGlowDot(x, y, color, r) {
+  ctx.save();
+  ctx.shadowColor = color; ctx.shadowBlur = 20;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI*2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(x, y, r*0.35, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawSkeleton(landmarks, color) {
+  ctx.save();
+  ctx.shadowColor = color; ctx.shadowBlur = 6;
+  ctx.strokeStyle = color; ctx.lineWidth = 1.2; ctx.globalAlpha = 0.4;
+  for (const [a,b] of CONNECTIONS) {
+    const pa = lm2px(landmarks[a]), pb = lm2px(landmarks[b]);
+    ctx.beginPath(); ctx.moveTo(pa.x,pa.y); ctx.lineTo(pb.x,pb.y); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawLaserBeam(p1, p2, lc, idx) {
+  const dx = p2.x-p1.x, dy = p2.y-p1.y;
+  const dist = Math.sqrt(dx*dx+dy*dy);
+  const maxD = W*0.7, t = Math.min(dist/maxD, 1);
+
+  const mx = (p1.x+p2.x)/2;
+  const my = (p1.y+p2.y)/2 + 15 + t*35 + Math.sin(Date.now()*0.003+idx)*6;
+  const flicker = 0.92 + Math.sin(Date.now()*0.02+idx*7)*0.08;
+  const alpha = (1 - t*0.4) * flicker;
+
+  // Outer wide glow
+  ctx.save();
+  ctx.globalAlpha = alpha * 0.2;
+  ctx.shadowColor = lc.outer; ctx.shadowBlur = 50;
+  ctx.strokeStyle = lc.outer; ctx.lineWidth = 14 - t*6;
+  ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.quadraticCurveTo(mx,my,p2.x,p2.y); ctx.stroke();
+  ctx.restore();
+
+  // Mid glow
+  ctx.save();
+  ctx.globalAlpha = alpha * 0.55;
+  ctx.shadowColor = lc.mid; ctx.shadowBlur = 22;
+  ctx.strokeStyle = lc.mid; ctx.lineWidth = 5 - t*2;
+  ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.quadraticCurveTo(mx,my,p2.x,p2.y); ctx.stroke();
+  ctx.restore();
+
+  // Bright core
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.shadowColor = lc.mid; ctx.shadowBlur = 8;
+  ctx.strokeStyle = lc.core; ctx.lineWidth = 2 - t*0.8;
+  ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.quadraticCurveTo(mx,my,p2.x,p2.y); ctx.stroke();
+  ctx.restore();
+}
+
+// --- Main loop ---
+let lastTime = performance.now();
+
+function render(now) {
+  requestAnimationFrame(render);
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+  ctx.clearRect(0, 0, W, H);
+
+  // Full quality mirrored video background (aspect-ratio preserving cover)
+  if (video.readyState >= 2) {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const scale = Math.max(W / vw, H / vh);
+    const dw = vw * scale, dh = vh * scale;
+    const dx = (W - dw) / 2, dy = (H - dh) / 2;
+    ctx.save();
+    ctx.translate(W, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, -dx, dy, dw, dh);
+    ctx.restore();
+  }
+
+  // Subtle darkening for contrast
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+
+  const handData = [
+    {lm: leftHand, col: '#0ff'},
+    {lm: rightHand, col: '#f0f'}
+  ];
+
+  for (const h of handData) {
+    if (!h.lm) continue;
+    drawSkeleton(h.lm, h.col);
+    for (let i = 0; i < 21; i++) {
+      const p = lm2px(h.lm[i]);
+      drawGlowDot(p.x, p.y, h.col, TIPS.includes(i) ? 7 : 3.5);
+    }
+  }
+
+  if (leftHand && rightHand) {
+    for (let i = 0; i < TIPS.length; i++) {
+      const lp = lm2px(leftHand[TIPS[i]]);
+      const rp = lm2px(rightHand[TIPS[i]]);
+      drawLaserBeam(lp, rp, LASER_COLORS[i], i);
+
+      // Touch → explosion
+      const tdx = lp.x-rp.x, tdy = lp.y-rp.y;
+      const tdist = Math.sqrt(tdx*tdx+tdy*tdy);
+      touchCooldowns[i] -= dt;
+      if (tdist < TOUCH_DIST && touchCooldowns[i] <= 0) {
+        spawnExplosion((lp.x+rp.x)/2, (lp.y+rp.y)/2, i);
+        touchCooldowns[i] = 0.25;
+      }
+    }
+
+    // Cross-strings
+    for (let i = 0; i < TIPS.length - 1; i++) {
+      const lp = lm2px(leftHand[TIPS[i]]);
+      const rp = lm2px(rightHand[TIPS[i+1]]);
+      ctx.save(); ctx.globalAlpha = 0.22;
+      drawLaserBeam(lp, rp, LASER_COLORS[(i+2)%5], i+5);
+      ctx.restore();
+    }
+  }
+
+  updateParticles(dt);
+  drawParticles();
+}
+
+init();
+requestAnimationFrame(render);
+
+window.addEventListener('resize', () => {
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W; canvas.height = H;
+});
+</script>
+</body>
+</html>
